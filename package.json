@@ -1,0 +1,23 @@
+{
+  "name": "3shape-dcm",
+  "version": "1.0.0",
+  "description": "Read 3Shape .dcm intraoral scans in JavaScript, including encrypted CE files. Exports STL and PLY. No dependencies.",
+  "type": "module",
+  "main": "parser.mjs",
+  "exports": {
+    ".": "./parser.mjs",
+    "./crypto": "./crypto.mjs"
+  },
+  "files": ["parser.mjs", "crypto.mjs", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "keywords": [
+    "3shape", "dcm", "hps", "intraoral", "scan", "dental",
+    "stl", "ply", "mesh", "trios", "blowfish"
+  ],
+  "homepage": "https://scanloupe.com",
+  "repository": { "type": "git", "url": "git+https://github.com/Erol444/3shape-dcm.git" },
+  "license": "MIT",
+  "engines": { "node": ">=18" }
+}
