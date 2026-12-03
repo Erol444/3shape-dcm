@@ -18,7 +18,7 @@ import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { parse, detectSchema, toPLY, toSTL } from './parser.mjs';
+import { parse, detectSchema, toPLY, toSTL, SUPPORTED_SCHEMAS } from './parser.mjs';
 import {
   md5Hex,
   adler32,
@@ -561,6 +561,102 @@ for (const [name, dcmPath, stlPath] of [
   }
   ok(`${name}: all ${fmt(triangles * 9)} triangle coordinates match exactly (${fmt(cornerMismatches)} mismatches)`,
     cornerMismatches === 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* 1e. regression: every fixture decodes to exactly what it did before */
+/* ------------------------------------------------------------------ */
+
+console.log('\n=== Regression: pinned output for every fixture ===\n');
+
+// [file under samples/, schema, vertices, faces, md5 of vertex bytes,
+//  md5 of index bytes, md5 of colour bytes or null]. Any change to what the
+// parser hands back for a file that already worked shows up here.
+const FIXTURES = [
+  ["example_ca.dcm","CA",7755,15510,"9e2ab5808d6800f74435041df25adf1c","72f3d7be5926bc2314d91a242b3445da",null],
+  ["Open3SDCM-TestData/Handle/HandleAngledLarge.dcm","CA",3776,7548,"f01a7307fef8629224480bf06b692128","e73e65ac6b062038d43f5215572c3ed6",null],
+  ["derived/cc_from_example_ca.dcm","CC",7755,15510,"9e2ab5808d6800f74435041df25adf1c","72f3d7be5926bc2314d91a242b3445da","6f452564d8e8b48349640bc8d80d175f"],
+  ["derived/cc_from_scan_040.dcm","CC",50648,101292,"13ada0032ff2dd5e879ba78f7f7937c4","2795c1afd6d719b90266df77fcc11c19","93f49663272a939278aad4c48bec2376"],
+  ["example_ce.dcm","CE",59091,118178,"88dff5a400671a74944551aa6d59e732","9ffd8650bd02e72aeee4d96c6c2426eb",null],
+  ["Open3SDCM-TestData/Hole3x5/Hole 3x5.dcm","CE",376,748,"da6818b45e16f6f47cce39a9e4da68d4","1e220650fefe1eb0bdf59a6980c2a2bc",null],
+  ["Open3SDCM-TestData/real-world/scan_012.dcm","CE",60117,120230,"7f9f9a21066069f18a84ae2c6f9e6e2c","5e9278bde509f744a237e2273cd0742b",null],
+  ["Open3SDCM-TestData/real-world/scan_039.dcm","CE",68698,136995,"7e53b98aaf17c5b7f4c90243cfb1e0b9","18582616a2536801f96f125ce2ff27e2",null],
+  ["Open3SDCM-TestData/real-world/scan_040.dcm","CE",50648,101292,"13ada0032ff2dd5e879ba78f7f7937c4","2795c1afd6d719b90266df77fcc11c19",null],
+];
+
+const asBytes = (a) => new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+const fixtureText = {};
+for (const [file, schema, vertexCount, faceCount, vMd5, iMd5, cMd5] of FIXTURES) {
+  const full = path.join(SAMPLES, file);
+  if (!existsSync(full)) {
+    ok(`${file} is present`, false);
+    continue;
+  }
+  const bytes = readFileSync(full);
+  fixtureText[schema] ??= [];
+  fixtureText[schema].push([file, bytes.toString('latin1')]);
+  let mesh;
+  try {
+    mesh = parse(bytes);
+  } catch (err) {
+    ok(`${file} parses (${err.code}: ${err.message.split('\n')[0]})`, false);
+    continue;
+  }
+  const same =
+    mesh.meta.schema === schema &&
+    mesh.vertices.length / 3 === vertexCount &&
+    mesh.indices.length / 3 === faceCount &&
+    md5Hex(asBytes(mesh.vertices)) === vMd5 &&
+    md5Hex(asBytes(mesh.indices)) === iMd5 &&
+    (mesh.colors ? md5Hex(mesh.colors) : null) === cMd5;
+  ok(`${schema}  ${file}: ${fmt(vertexCount)} vertices, ${fmt(faceCount)} faces, unchanged`, same);
+}
+
+for (const schema of SUPPORTED_SCHEMAS) {
+  const count = FIXTURES.filter((f) => f[1] === schema).length;
+  ok(`${schema} has at least two fixtures (${count})`, count >= 2);
+}
+
+// The smallest CC mesh hpsdecode tests with (MIT): three vertices, one face,
+// and an RGB colour per vertex.
+{
+  const mesh = parse(`<HPS version="1.1"><Packed_geometry><Schema>CC</Schema><Binary_data><CC version="1.0">
+    <Vertices base64_encoded_bytes="36" vertex_count="3">AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA</Vertices>
+    <Facets base64_encoded_bytes="1" facet_count="1" color="16744512">BA==</Facets>
+    </CC></Binary_data></Packed_geometry>
+    <VertexColorSets><VertexColorSet Id="fluorescence" Base64EncodedBytes="9">/wAAAP8AAAD/</VertexColorSet></VertexColorSets></HPS>`);
+  ok('hpsdecode\'s three-vertex CC mesh: one face, red/green/blue vertices',
+    mesh.indices.length === 3 && Array.from(mesh.colors).join() === '255,0,0,0,255,0,0,0,255');
+}
+
+/* ------------------------------------------------------------------ */
+/* 1f. headers whose vertex_count disagrees with the payload           */
+/* ------------------------------------------------------------------ */
+
+console.log('\n=== Regression: vertex_count that disagrees with the payload ===\n');
+
+// A TRIOS 3 export (ScanItDental 2.1.3) declared 90152 vertices and packed
+// 90138. Its checksum and facet stream both agree on 90138, so it must open.
+// A header that understates the count is still an error. Checked for every
+// schema, on a real fixture, by editing only the vertex_count attribute.
+for (const schema of SUPPORTED_SCHEMAS) {
+  const [file, text] = fixtureText[schema]?.[0] ?? [];
+  if (!text) continue;
+  const reference = parse(Buffer.from(text, 'latin1'));
+  const n = reference.vertices.length / 3;
+  const withCount = (count) => Buffer.from(text.replace(/vertex_count="\d+"/, `vertex_count="${count}"`), 'latin1');
+
+  let over;
+  try { over = parse(withCount(n + 14)); } catch (err) { over = err; }
+  ok(
+    `${schema}  ${file} with vertex_count ${n + 14}: opens, same mesh, flagged`,
+    over?.meta?.vertexCountMismatch === true &&
+      md5Hex(asBytes(over.vertices)) === md5Hex(asBytes(reference.vertices)) &&
+      md5Hex(asBytes(over.indices)) === md5Hex(asBytes(reference.indices)),
+  );
+  let under;
+  try { parse(withCount(n - 14)); } catch (err) { under = err; }
+  ok(`${schema}  ${file} with vertex_count ${n - 14}: rejected with PARSE_ERROR`, under?.code === 'PARSE_ERROR');
 }
 
 /* ------------------------------------------------------------------ */

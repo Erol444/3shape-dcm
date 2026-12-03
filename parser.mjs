@@ -454,12 +454,18 @@ function decodeFacets(data, vertexCount, indexBits) {
  * @param {number} declaredVertexCount from the `vertex_count` attribute
  * @param {number|null} checkValue from the `check_value` attribute
  * @param {string} schema
+ * @param {number} [payloadBytes] from the `base64_encoded_bytes` attribute
  * @returns {{bytes: Uint8Array, keyBytes: number, ekid: string, packageHash: string|null,
  *   checkValue: number|null, computedCheckValue: number|null, verified: boolean}}
  */
-function decryptVertices(cipherBytes, properties, declaredVertexCount, checkValue, schema) {
+function decryptVertices(cipherBytes, properties, declaredVertexCount, checkValue, schema, payloadBytes = 0) {
   const { key, packageHash, ekid } = deriveCeKey(properties);
-  const expectedBytes = declaredVertexCount > 0 ? declaredVertexCount * 12 : 0;
+  // base64_encoded_bytes is the plaintext length. It normally equals
+  // vertex_count * 12, but when the two disagree it is the one that is right.
+  const expectedBytes =
+    payloadBytes > 0 && payloadBytes % 12 === 0 && payloadBytes <= cipherBytes.length
+      ? payloadBytes
+      : declaredVertexCount > 0 ? declaredVertexCount * 12 : 0;
   const bytes = decryptCePayload(cipherBytes, key, { expectedBytes });
 
   // The stored check value is byte-swapped relative to a plain Adler-32.
@@ -553,7 +559,8 @@ export function parse(input) {
   let vertexBytes = base64Decode(verticesEl.text);
   let decryption = null;
   if (ENCRYPTED_SCHEMAS.includes(schema)) {
-    decryption = decryptVertices(vertexBytes, properties, declaredVertexCount, checkValue, schema);
+    const payloadBytes = Number(verticesEl.attrs.base64_encoded_bytes ?? 0);
+    decryption = decryptVertices(vertexBytes, properties, declaredVertexCount, checkValue, schema, payloadBytes);
     vertexBytes = decryption.bytes;
   }
   if (vertexBytes.length % 12 !== 0) {
@@ -563,11 +570,19 @@ export function parse(input) {
     );
   }
   const vertexCount = vertexBytes.length / 12;
-  if (declaredVertexCount && vertexCount !== declaredVertexCount) {
-    throw new HPSError(
-      `Vertex count mismatch: header says ${declaredVertexCount}, payload holds ${vertexCount}`,
-      'PARSE_ERROR',
-    );
+  // Some scanner exports (seen on a TRIOS 3 file, ss3SD700) write a
+  // vertex_count larger than the vertices they actually pack: 90152 declared,
+  // 90138 stored. The stored block is the real one: its Adler-32 matches the
+  // file's check_value and the facet stream uses exactly those vertices. So a
+  // header that overstates the count is tolerated, but only once the facet
+  // stream below proves the payload complete. Anything else is still an error.
+  const vertexCountMismatch = declaredVertexCount > 0 && vertexCount !== declaredVertexCount;
+  const mismatchMessage = `Vertex count mismatch: header says ${declaredVertexCount}, payload holds ${vertexCount}`;
+  if (vertexCountMismatch) {
+    const payloadProven = decryption ? decryption.verified : true;
+    if (vertexCount > declaredVertexCount || !payloadProven) {
+      throw new HPSError(mismatchMessage, 'PARSE_ERROR');
+    }
   }
   const vertices = new Float32Array(vertexBytes.buffer, vertexBytes.byteOffset, vertexCount * 3);
 
@@ -592,7 +607,18 @@ export function parse(input) {
     }
   }
   if (!decoded) {
+    if (vertexCountMismatch) throw new HPSError(mismatchMessage, 'PARSE_ERROR');
     throw new HPSError(`Could not decode the facet stream.\n  ${attempts.join('\n  ')}`, 'PARSE_ERROR');
+  }
+  if (vertexCountMismatch) {
+    let maxIndex = -1;
+    for (const i of decoded.indices) if (i > maxIndex) maxIndex = i;
+    const consistent =
+      declaredFaceCount > 0 &&
+      decoded.indices.length / 3 === declaredFaceCount &&
+      decoded.vertexPtr === vertexCount &&
+      maxIndex === vertexCount - 1;
+    if (!consistent) throw new HPSError(mismatchMessage, 'PARSE_ERROR');
   }
 
   /* colors */
@@ -633,6 +659,7 @@ export function parse(input) {
     faceCount: decoded.indices.length / 3,
     declaredVertexCount,
     declaredFaceCount,
+    vertexCountMismatch,
     indexBits: decoded.indexBits,
     opCounts: decoded.opCounts,
     checkValue,
